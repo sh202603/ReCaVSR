@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -81,14 +82,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--compile-blocks",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compile DiT blocks with torch.compile (default: enabled).",
+        default=False,
+        help="Compile DiT blocks with torch.compile (default: disabled in this fork; "
+        "upstream enables it).",
     )
     parser.add_argument(
         "--compile-decoder",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compile Wan or FlashDecoder (default: enabled).",
+        default=False,
+        help="Compile Wan or FlashDecoder (default: disabled in this fork; "
+        "upstream enables it).",
     )
     parser.add_argument(
         "--channels-last-decoder",
@@ -101,6 +104,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="default",
         choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
         help="DiT compilation mode only; VAE compilation uses the default mode.",
+    )
+    parser.add_argument(
+        "--weight-offload",
+        action="store_true",
+        help="Keep the DiT block weights in page-locked host memory and stream them "
+        "to the GPU one block at a time. Saves about 10 GiB of VRAM; same output.",
+    )
+    parser.add_argument(
+        "--dit-weights",
+        choices=("bf16", "fp8"),
+        default="bf16",
+        help="fp8 runs the linears of the DiT blocks in FP8 (RTX 40 series or newer): "
+        "faster and half the weights, with a slightly different output.",
+    )
+    parser.add_argument(
+        "--kv-cache",
+        choices=("gpu", "cpu"),
+        default="gpu",
+        help="Where the K/V history lives (default: gpu). cpu keeps it in page-locked "
+        "host memory and uploads one layer at a time; same output.",
+    )
+    parser.add_argument(
+        "--lq-chunk",
+        action="store_true",
+        help="Run the LQ projection four frames at a time, which lowers the peak of "
+        "the first block. The output differs by rounding only.",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fps", type=float)
@@ -190,7 +219,12 @@ def main() -> None:
     # CPU I/O is intentionally offline; only the model and its caches stream.
     # Keep both sessions alive across all chunks of this video.
     with torch.inference_mode(), torch.cuda.device(device):
-        model = load_model(args.model_dir, device=device)
+        model = load_model(
+            args.model_dir,
+            device=device,
+            offload=args.weight_offload,
+            weights=args.dit_weights,
+        )
         vae = load_decoder(
             args.model_dir,
             device=device,
@@ -208,10 +242,13 @@ def main() -> None:
             window=args.window,
             compile_blocks=args.compile_blocks,
             compile_mode=args.compile_mode,
+            kv_cache=args.kv_cache,
+            lq_chunk=args.lq_chunk,
         )
         decoder = create_decoder_session(vae, compile_decoder=args.compile_decoder)
         output = np.empty((len(frames), height, width, 3), dtype=np.uint8)
         events = []
+        loaded_gib = torch.cuda.memory_allocated(device) / 2**30
         torch.cuda.reset_peak_memory_stats(device)
         torch.cuda.synchronize(device)
         start_time = time.perf_counter()
@@ -291,6 +328,9 @@ def main() -> None:
                 end.elapsed_time(decoded) for _, end, decoded in events
             ),
             "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30,
+            "allocated_after_load_gib": loaded_gib,
+            "output_sha256": hashlib.sha256(output).hexdigest(),
+            "dit_weights": model.dit_weights,
             "audio": "not copied",
             "frame_rate_policy": "constant average input fps",
         }

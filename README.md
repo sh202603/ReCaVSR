@@ -17,6 +17,52 @@ cache scopes to transformer layers, and decodes with a low-resolution-conditione
 FlashDecoder. This repository provides the inference code and links to pretrained
 weights.
 
+## About this fork
+
+This is a fork of [kopperx/ReCaVSR](https://github.com/kopperx/ReCaVSR) that runs
+on Windows and in much less VRAM. The model and its weights are the same.
+
+- **Windows 11 support**: the same setup and commands as on Linux
+  (`triton-windows` is installed in place of Triton).
+- **Weight streaming** (`--weight-offload`): the DiT block weights stay in
+  page-locked host memory and are copied to the GPU one block ahead of use.
+  About 8.5 GiB less VRAM at the same speed. The output is unchanged.
+- **K/V history in host memory** (`--kv-cache cpu`): the GPU holds the history
+  of one layer at a time. The output is unchanged; a few percent slower.
+- **Chunked LQ projection** (`--lq-chunk`): the input projection runs four
+  frames at a time, which removes the peak of the first block. 4× of 720×480
+  does not fit in 16 GB without it. The output differs by rounding.
+- **Optional FP8 weights** (`--dit-weights fp8`, RTX 40 series or newer): the
+  linears of the DiT blocks run in FP8. About 1.3 times as fast and half the
+  weights, with a slightly different output.
+- **No compilation by default**: `torch.compile` is off unless
+  `--compile-blocks` / `--compile-decoder` are given. On the GPU below the
+  uncompiled run is faster end to end, starts at once, and gives the same
+  output on every run; with compilation the output varied between runs of
+  the same command.
+
+Measured on an RTX 5080 (16 GB), Windows 11, PyTorch 2.10.0+cu128, 890 frames
+of 720×480. Speed is frames per second of the model loop (reading and encoding
+the video excluded); peak VRAM is what PyTorch allocated.
+
+| Output | Options | fps | Peak VRAM |
+|---|---|---|---|
+| 1440×960 (2×) | upstream defaults (compiled) | 10.7 | 13.6 GiB |
+| 1440×960 (2×) | this fork's defaults | 13.5 | 12.8 GiB |
+| 1440×960 (2×) | `--weight-offload` | 13.4 | 4.3 GiB |
+| 1440×960 (2×) | `--weight-offload --kv-cache cpu --lq-chunk` | 12.6 | 3.2 GiB |
+| 1440×960 (2×) | `--dit-weights fp8` | 17.0 | 8.8 GiB |
+| 1440×960 (2×) | `--dit-weights fp8 --weight-offload` | 16.9 | 4.0 GiB |
+| 2880×1920 (4×, 205 frames) | upstream defaults | out of memory | |
+| 2880×1920 (4×, 205 frames) | `--weight-offload --kv-cache cpu --lq-chunk` | 2.7 | 7.4 GiB |
+| 2880×1920 (4×, 205 frames) | the same with `--dit-weights fp8` | 3.7 | 7.1 GiB |
+
+Without compilation, `--weight-offload` and `--kv-cache cpu` gave the same
+frames as this fork's defaults, bit for bit (the report's `output_sha256`).
+Against the bf16 defaults, `--lq-chunk` is about 46 dB and `--dit-weights fp8`
+about 45 dB away (PSNR of the encoded 2× outputs). Weight streaming locks
+about 10 GiB of host memory (5 GiB with FP8).
+
 ## Visual Results
 
 | Low-resolution input | ReCaVSR output (4×) |
@@ -26,14 +72,14 @@ weights.
 
 ## Quick Start
 
-**Requirements:** Linux x86-64, Python 3.11–3.13, an NVIDIA GPU, and a CUDA
-13.0-compatible driver. Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+**Requirements:** Linux x86-64 or Windows 11, Python 3.11–3.13, an NVIDIA GPU,
+and a CUDA 13.0-compatible driver. Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
 before running these commands.
 
 1. Clone the repository and install the locked dependencies:
 
    ```bash
-   git clone https://github.com/kopperx/ReCaVSR.git
+   git clone https://github.com/sh202603/ReCaVSR.git
    cd ReCaVSR
    uv sync --locked
    ```
@@ -56,8 +102,7 @@ before running these commands.
      --frames 31
    ```
 
-The first run may take longer because compilation is enabled by default. To
-process the full demo, omit `--frames` and choose a new `--output` path; the
+To process the full demo, omit `--frames` and choose a new `--output` path; the
 script does not overwrite existing results.
 
 ## Pretrained Models
@@ -90,7 +135,10 @@ uvx hf download kopper/ReCaVSR vae.safetensors --local-dir checkpoints
 - `--color-fix wavelet` or `--color-fix adain` enables color correction.
 - `--model-dir /path/to/checkpoints` selects another model directory.
 - `--frames 31` limits the run to a short preview.
-- `--no-compile-blocks --no-compile-decoder` disables compilation.
+- `--compile-blocks --compile-decoder` enables `torch.compile` (upstream's
+  default; see [About this fork](#about-this-fork)).
+- `--weight-offload`, `--kv-cache cpu`, `--lq-chunk` and `--dit-weights fp8`
+  lower the VRAM use or raise the speed; see [About this fork](#about-this-fork).
 
 Input may also be a numbered image directory; use `--fps` to set its playback
 rate. See `uv run python inference.py --help` for the full CLI reference.

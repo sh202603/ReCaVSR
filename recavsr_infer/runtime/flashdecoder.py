@@ -92,6 +92,10 @@ class FlashDecoderSession:
                 },
             )
 
+    def reset(self):
+        """Return to the start of a video, keeping the compiled decoder."""
+        self.state = self.model.init_state()
+
     @staticmethod
     def _tensor_step(model, latent_frame, lr_up, backbone, refinement, first):
         # The growing chronological counter must never enter a compiled graph.

@@ -54,8 +54,25 @@ def validate_package(root: str | Path) -> None:
             raise ValueError(f"DiT checkpoint is missing {prefix} parameters.")
 
 
-def load_model(model_dir: str | Path, *, device="cuda:0") -> WanTransformer3DModel:
-    """Load one complete checkpoint strictly; no adapter merging or key rewriting."""
+def load_model(
+    model_dir: str | Path,
+    *,
+    device="cuda:0",
+    offload: bool = False,
+    weights: str = "bf16",
+) -> WanTransformer3DModel:
+    """Load one complete checkpoint strictly; no adapter merging or key rewriting.
+
+    With ``offload`` the weights of the blocks stay in page-locked host memory and are
+    streamed to the GPU one block at a time (``model.block_streamer``, see
+    runtime/offload.py); everything else goes to the GPU as usual.
+
+    ``weights="fp8"`` converts the linears of the blocks to FP8 (models/fp8.py), which
+    halves them and changes the output slightly. Where the GPU cannot run FP8 it
+    warns and keeps bf16; ``model.dit_weights`` tells which one is in use.
+    """
+    if weights not in ("bf16", "fp8"):
+        raise ValueError("weights must be 'bf16' or 'fp8'.")
     root = Path(model_dir)
     validate_package(root)
     config = json.loads((root / "model_config.json").read_text())
@@ -63,4 +80,32 @@ def load_model(model_dir: str | Path, *, device="cuda:0") -> WanTransformer3DMod
     state = load_file(root / "transformer.safetensors")
     model.load_state_dict(state, strict=True, assign=True)
     del state
-    return model.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+    model.block_streamer, model.dit_weights = None, "bf16"
+    if weights == "fp8":
+        from .models.fp8 import convert_block_fp8, fp8_usable
+
+        if not fp8_usable(device):
+            weights = "bf16"
+    if not offload and weights == "bf16":
+        return model.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+    model.eval().requires_grad_(False)
+    blocks, model.blocks = model.blocks, torch.nn.ModuleList()
+    model.to(device=device, dtype=torch.bfloat16)
+    model.blocks = blocks
+    streamer = None
+    if offload:
+        from .runtime.offload import BlockStreamer
+
+        streamer = BlockStreamer(device)
+    # One block at a time: converted on the GPU, then packed into host memory.
+    for block in blocks:
+        if weights == "fp8" or not offload:
+            block.to(device=device, dtype=torch.bfloat16)
+        if weights == "fp8":
+            convert_block_fp8(block)
+        if offload:
+            streamer.pack(block, None if weights == "fp8" else torch.bfloat16)
+    if offload:
+        streamer.start()
+    model.block_streamer, model.dit_weights = streamer, weights
+    return model

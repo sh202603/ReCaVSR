@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -21,6 +24,10 @@ from .constants import (
 )
 from .rope import RollingRoPE, apply_rotary
 
+_LQ_CHUNK_FRAMES = 4  # one latent frame of the LQ projection
+# Query tile (height, width) and warps of the windowed self-attention kernel.
+REFERENCE_ATTENTION_TILE = (4, 8, 4)
+
 
 class PreparedBlock(nn.Module):
     """Compile-friendly block: fixed conditioning inside, mutable KV state outside."""
@@ -33,9 +40,14 @@ class PreparedBlock(nn.Module):
         *,
         window=DEFAULT_SPATIAL_WINDOW,
         native_norms=False,
+        attention_tile=REFERENCE_ATTENTION_TILE,
     ):
         super().__init__()
         self.block = block
+        tile_h, tile_w, warps = attention_tile
+        self.paired = functools.partial(
+            paired_attention, query_tile_h=tile_h, query_tile_w=tile_w, num_warps=warps
+        )
         self.height, self.width = rope.height, rope.width
         self.window = tuple(window)
         self.native_norms = native_norms
@@ -96,7 +108,7 @@ class PreparedBlock(nn.Module):
         q = self.spatial(self.rms_norm(a.norm_q, q).unflatten(2, (a.heads, -1)))
         k = self.spatial(self.rms_norm(a.norm_k, k).unflatten(2, (a.heads, -1)))
         v = v.unflatten(2, (a.heads, -1))
-        attention = paired_attention if self.local else sdpa_attention
+        attention = self.paired if self.local else sdpa_attention
         out = attention(
             q,
             k,
@@ -151,7 +163,19 @@ class TransformerSession:
         compile_blocks=False,
         compile_mode="default",
         native_norms=False,
+        kv_cache="gpu",
+        lq_chunk=False,
+        attention_tile=REFERENCE_ATTENTION_TILE,
     ):
+        """``kv_cache="cpu"`` keeps the K/V history in host memory (same output).
+
+        ``lq_chunk`` feeds the LQ projection of the first block a few frames at a
+        time, which lowers its peak memory. The convolutions are causal, so the
+        tokens are the same up to the rounding of a different convolution batch.
+        Weight streaming is on when the model was loaded with it (see weights.py).
+        """
+        if kv_cache not in ("gpu", "cpu"):
+            raise ValueError("kv_cache must be 'gpu' or 'cpu'.")
         if (
             height % SPATIAL_TOKEN_STRIDE
             or width % SPATIAL_TOKEN_STRIDE
@@ -182,16 +206,22 @@ class TransformerSession:
             torch.tensor([INFERENCE_TIMESTEP], device=self.device),
             prompt.to(device=self.device, dtype=self.dtype),
         )
-        self.cores = [
-            PreparedBlock(
-                b,
-                self.conditioning,
-                self.rope,
-                window=window,
-                native_norms=native_norms,
-            ).eval()
-            for b in model.blocks
-        ]
+        self.streamer = getattr(model, "block_streamer", None)
+        self.kv_host, self.lq_chunk, self.seed = kv_cache == "cpu", lq_chunk, seed
+        self.cores = []
+        for index, b in enumerate(model.blocks):
+            # Preparing a block reads its weights (the text K/V), so they must be loaded.
+            with self._weights(index):
+                self.cores.append(
+                    PreparedBlock(
+                        b,
+                        self.conditioning,
+                        self.rope,
+                        window=window,
+                        native_norms=native_norms,
+                        attention_tile=attention_tile,
+                    ).eval()
+                )
         if compile_blocks:
             # Finite signatures: prefix, capacities 0/1/2/4/6 and distinct fill states.
             torch._dynamo.config.recompile_limit = 64
@@ -208,18 +238,48 @@ class TransformerSession:
                 )
                 for b in self.cores
             ]
+        self.generator = torch.Generator(device=self.device)
+        self.reset()
+
+    def _weights(self, index):
+        if self.streamer is None:
+            return contextlib.nullcontext()
+        return self.streamer.block(index)
+
+    def reset(self):
+        """Return to the start of a video, keeping the prepared (compiled) blocks."""
+        router = self.model._static_kv_router
         self.caches = [
             FixedKVCache(
                 a,
                 initial=router.anchor_initial_index,
                 stride=router.anchor_stride_latents,
                 anchors=router.anchor_capacity_latents,
+                host=self.kv_host,
             )
             for a in router.layer_actions
         ]
-        self.lq_state = model.lq_proj.create_streaming_state()
-        self.generator = torch.Generator(device=self.device).manual_seed(seed)
+        self.lq_state = self.model.lq_proj.create_streaming_state()
+        self.generator.manual_seed(self.seed)
         self.latent_offset, self.previous_latents = 0, None
+
+    def _project_lq(self, lq):
+        m = self.model
+        if not self.lq_chunk or lq.shape[2] <= _LQ_CHUNK_FRAMES:
+            return m.lq_proj.forward_streaming(lq.to(self.device, self.dtype), self.lq_state)
+        # The first frame alone, then four at a time: each piece emits whole latents.
+        edges = [0, 1] if self.lq_state.conv1.seen_frames == 0 else [0]
+        while edges[-1] < lq.shape[2]:
+            edges.append(min(edges[-1] + _LQ_CHUNK_FRAMES, lq.shape[2]))
+        return torch.cat(
+            [
+                m.lq_proj.forward_streaming(
+                    lq[:, :, a:b].to(self.device, self.dtype), self.lq_state
+                )
+                for a, b in zip(edges, edges[1:])
+            ],
+            dim=1,
+        )
 
     @torch.inference_mode()
     def step(
@@ -260,17 +320,17 @@ class TransformerSession:
             else self.previous_latents
         )
         hidden = m.patch_embedding(noise.to(self.dtype)).flatten(2).transpose(1, 2)
-        hidden = hidden + m.lq_proj.forward_streaming(
-            lq.to(self.device, self.dtype), self.lq_state
-        )
+        hidden = hidden + self._project_lq(lq)
         hidden = hidden + m.sr_proj(
             m.patch_embedding(recycle).flatten(2).transpose(1, 2)
         )
         origin, positions = self.rope.positions(self.latent_offset, frames)
         dummy = hidden.unflatten(2, (m.config.num_attention_heads, -1))
-        for core, cache in zip(self.cores, self.caches):
+        for index, (core, cache) in enumerate(zip(self.cores, self.caches)):
             history = cache.history(dummy, origin=origin)
-            hidden, k, v = core(hidden, *history, positions)
+            with self._weights(index):
+                hidden, k, v = core(hidden, *history, positions)
+            del history
             cache.commit(k, v, frames=frames, start=self.latent_offset)
         shift, scale = (
             m.scale_shift_table.unsqueeze(0) + self.conditioning.temb.unsqueeze(2)

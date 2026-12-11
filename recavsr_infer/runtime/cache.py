@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import warnings
 from functools import lru_cache
 
 import torch
 
+from ..host_memory import locked_empty
 from .constants import ROPE_WINDOW_LATENTS
 
 ACTIONS = {
@@ -28,6 +30,18 @@ def _metadata(device: str, slots: tuple, positions: tuple):
     )
 
 
+def _host_empty(shape, dtype):
+    try:
+        return locked_empty(shape, dtype)
+    except (RuntimeError, OSError, ValueError) as error:
+        warnings.warn(
+            f"The K/V history could not lock host memory ({error}); "
+            "using pageable memory, which is slower.",
+            stacklevel=2,
+        )
+        return torch.empty(shape, dtype=dtype)
+
+
 def retained_frames(indices, action, *, initial=5, stride=6, anchors=2):
     """Select a chronological union of recent frames and periodic anchors."""
     recent, use_anchor = ACTIONS[action]
@@ -46,9 +60,13 @@ class FixedKVCache:
 
     Retention selects logical frame IDs; physical slots remain stable until reused.
     No past activations are recomputed when the rolling RoPE origin advances.
+
+    With ``host=True`` the buffers live in page-locked host memory and ``history``
+    uploads them for the block that reads them, so the GPU holds the history of one
+    layer at a time. The planes are copied bit for bit.
     """
 
-    def __init__(self, action, *, initial=5, stride=6, anchors=2):
+    def __init__(self, action, *, initial=5, stride=6, anchors=2, host=False):
         if action not in ACTIONS or stride <= 0 or anchors <= 0:
             raise ValueError("Invalid static KV router.")
         self.action, self.initial, self.stride, self.anchors = (
@@ -59,6 +77,7 @@ class FixedKVCache:
         )
         recent, use_anchor = ACTIONS[action]
         self.capacity = recent + (anchors if use_anchor else 0)
+        self.host = host
         self.key = self.value = None
         self.frame_to_slot: dict[int, int] = {}
         self.next_latent_frame = 0
@@ -80,6 +99,13 @@ class FixedKVCache:
         )
         positions = mapped + (0,) * (self.capacity - len(ids))
         si, pi = _metadata(str(current.device), slots, positions)
+        if self.host:
+            return (
+                self.key.to(current.device, non_blocking=True),
+                self.value.to(current.device, non_blocking=True),
+                si,
+                pi,
+            )
         return self.key, self.value, si, pi
 
     def commit(self, key, value, *, frames, start):
@@ -111,7 +137,11 @@ class FixedKVCache:
             return
         if self.key is None:
             shape = (key.shape[0], self.capacity * span, *key.shape[2:])
-            self.key, self.value = key.new_empty(shape), value.new_empty(shape)
+            if self.host:
+                self.key = _host_empty(shape, key.dtype)
+                self.value = _host_empty(shape, value.dtype)
+            else:
+                self.key, self.value = key.new_empty(shape), value.new_empty(shape)
         self.frame_to_slot = {
             i: s for i, s in self.frame_to_slot.items() if i in selected
         }

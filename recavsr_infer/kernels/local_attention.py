@@ -188,6 +188,7 @@ def paired_attention(
     query_tile_h: int = 4,
     query_tile_w: int = 8,
     key_tile: int = 64,
+    num_warps: int = 4,
 ) -> torch.Tensor:
     if q.device.type != "cuda" or q.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("The paired kernel requires CUDA BF16/FP16.")
@@ -253,7 +254,7 @@ def paired_attention(
         key_tile,
         min(height, wh + bh - 1),
         min(width, ww + bw - 1),
-        num_warps=4,
+        num_warps=num_warps,
         num_stages=2,
         enable_fp_fusion=False,
     )
