@@ -65,7 +65,9 @@ def load_model(
 
     With ``offload`` the weights of the blocks stay in page-locked host memory and are
     streamed to the GPU one block at a time (``model.block_streamer``, see
-    runtime/offload.py); everything else goes to the GPU as usual.
+    runtime/offload.py); everything else goes to the GPU as usual. The projections
+    that only build the text K/V are not streamed: they stay where they are until the
+    first session has used and released them (``text_kv`` in runtime/transformer.py).
 
     ``weights="fp8"`` converts the linears of the blocks to FP8 (models/fp8.py), which
     halves them and changes the output slightly. Where the GPU cannot run FP8 it
@@ -95,6 +97,7 @@ def load_model(
     streamer = None
     if offload:
         from .runtime.offload import BlockStreamer
+        from .runtime.transformer import text_projections
 
         streamer = BlockStreamer(device)
     # One block at a time: converted on the GPU, then packed into host memory.
@@ -104,7 +107,11 @@ def load_model(
         if weights == "fp8":
             convert_block_fp8(block)
         if offload:
-            streamer.pack(block, None if weights == "fp8" else torch.bfloat16)
+            streamer.pack(
+                block,
+                None if weights == "fp8" else torch.bfloat16,
+                skip=text_projections(block),
+            )
     if offload:
         streamer.start()
     model.block_streamer, model.dit_weights = streamer, weights

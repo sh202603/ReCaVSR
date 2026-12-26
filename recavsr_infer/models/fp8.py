@@ -107,7 +107,7 @@ def _targets(block):
     """(parent, attribute) of every linear evaluated per step in one block.
 
     The cross-attention K/V projections are skipped: they only build the static
-    text cache, which is computed before conversion.
+    text K/V and are released once it exists (``text_kv`` in runtime/transformer.py).
     """
     yield from ((block.attn1, name) for name in ("to_q", "to_k", "to_v"))
     yield block.attn1.to_out, "0"

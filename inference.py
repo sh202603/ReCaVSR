@@ -109,7 +109,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--weight-offload",
         action="store_true",
         help="Keep the DiT block weights in page-locked host memory and stream them "
-        "to the GPU one block at a time. Saves about 10 GiB of VRAM; same output.",
+        "to the GPU one block at a time. Saves about 7.5 GiB of VRAM; same output.",
     )
     parser.add_argument(
         "--dit-weights",

@@ -29,6 +29,36 @@ _LQ_CHUNK_FRAMES = 4  # one latent frame of the LQ projection
 REFERENCE_ATTENTION_TILE = (4, 8, 4)
 
 
+def text_projections(block):
+    """The linears of a block that are only read to build its text K/V."""
+    return block.attn2.to_k, block.attn2.to_v
+
+
+def text_kv(block, text):
+    """Cross-attention K/V of the prompt for one block, computed once per model.
+
+    They depend on the prompt alone. The first session computes them and then
+    releases the two projections that produced them (1.06 GiB over the 30 blocks),
+    which no step reads. Later sessions of the same model reuse the result, so the
+    model stays tied to that prompt.
+    """
+    cached = getattr(block, "_text_kv", None)
+    if cached is None:
+        attention = block.attn2
+        for linear in text_projections(block):
+            # Weight streaming leaves these on the host, see weights.py.
+            linear.to(device=text.device, dtype=text.dtype)
+        key, value = attention.precompute_cross_attention_kv(text)
+        attention.to_k = attention.to_v = None
+        block._text_kv = cached = (text, key, value)
+    elif cached[0].shape != text.shape or not torch.equal(cached[0], text):
+        raise ValueError(
+            "The text K/V projections were released after the first session; "
+            "load the model again to use another prompt."
+        )
+    return cached[1:]
+
+
 class PreparedBlock(nn.Module):
     """Compile-friendly block: fixed conditioning inside, mutable KV state outside."""
 
@@ -58,9 +88,7 @@ class PreparedBlock(nn.Module):
             block.scale_shift_table.unsqueeze(0) + conditioning.timestep_proj.float()
         )
         self.register_buffer("modulation", modulation)
-        cross_k, cross_v = block.attn2.precompute_cross_attention_kv(
-            conditioning.encoder_hidden_states
-        )
+        cross_k, cross_v = text_kv(block, conditioning.encoder_hidden_states)
         self.register_buffer("cross_k", cross_k)
         self.register_buffer("cross_v", cross_v)
         self.register_buffer("spatial_cos", rope.spatial_cos)
@@ -210,7 +238,8 @@ class TransformerSession:
         self.kv_host, self.lq_chunk, self.seed = kv_cache == "cpu", lq_chunk, seed
         self.cores = []
         for index, b in enumerate(model.blocks):
-            # Preparing a block reads its weights (the text K/V), so they must be loaded.
+            # Preparing a block reads its weights (the modulation table), so they must
+            # be loaded.
             with self._weights(index):
                 self.cores.append(
                     PreparedBlock(

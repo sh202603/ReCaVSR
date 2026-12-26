@@ -26,12 +26,16 @@ on Windows and in much less VRAM. The model and its weights are the same.
   (`triton-windows` is installed in place of Triton).
 - **Weight streaming** (`--weight-offload`): the DiT block weights stay in
   page-locked host memory and are copied to the GPU one block ahead of use.
-  About 8.5 GiB less VRAM at the same speed. The output is unchanged.
+  About 7.5 GiB less VRAM at the same speed. The output is unchanged.
 - **K/V history in host memory** (`--kv-cache cpu`): the GPU holds the history
   of one layer at a time. The output is unchanged; a few percent slower.
 - **Chunked LQ projection** (`--lq-chunk`): the input projection runs four
   frames at a time, which removes the peak of the first block. 4× of 720×480
   does not fit in 16 GB without it. The output differs by rounding.
+- **Text K/V projections released**: the two linears of every DiT block that
+  only build the K/V of the prompt are freed once those are computed. About
+  1 GiB less VRAM, or 1 GiB less locked host memory with weight streaming. The
+  output is unchanged.
 - **Optional FP8 weights** (`--dit-weights fp8`, RTX 40 series or newer): the
   linears of the DiT blocks run in FP8. About 1.3 times as fast and half the
   weights, with a slightly different output.
@@ -43,7 +47,9 @@ on Windows and in much less VRAM. The model and its weights are the same.
 
 Measured on an RTX 5080 (16 GB), Windows 11, PyTorch 2.10.0+cu128, 890 frames
 of 720×480. Speed is frames per second of the model loop (reading and encoding
-the video excluded); peak VRAM is what PyTorch allocated.
+the video excluded); peak VRAM is what PyTorch allocated. The table was measured
+before the text K/V projections were released: the rows without
+`--weight-offload` now peak about 1 GiB lower.
 
 | Output | Options | fps | Peak VRAM |
 |---|---|---|---|
@@ -61,7 +67,7 @@ Without compilation, `--weight-offload` and `--kv-cache cpu` gave the same
 frames as this fork's defaults, bit for bit (the report's `output_sha256`).
 Against the bf16 defaults, `--lq-chunk` is about 46 dB and `--dit-weights fp8`
 about 45 dB away (PSNR of the encoded 2× outputs). Weight streaming locks
-about 10 GiB of host memory (5 GiB with FP8).
+about 8 GiB of host memory (4 GiB with FP8).
 
 ## Visual Results
 

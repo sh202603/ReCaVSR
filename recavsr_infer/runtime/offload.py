@@ -25,9 +25,17 @@ from ..host_memory import locked_empty
 _ALIGN = 512  # what the CUDA caching allocator guarantees, so kernels see the same alignment
 
 
-def block_tensors(block: nn.Module) -> list[torch.Tensor]:
+def block_tensors(block: nn.Module, skip=()) -> list[torch.Tensor]:
+    """The parameters and buffers of ``block`` except those of the modules in ``skip``."""
+    skipped = {
+        id(t)
+        for module in skip
+        for t in itertools.chain(module.parameters(), module.buffers())
+    }
     return [
-        t for t in itertools.chain(block.parameters(), block.buffers()) if t is not None
+        t
+        for t in itertools.chain(block.parameters(), block.buffers())
+        if t is not None and id(t) not in skipped
     ]
 
 
@@ -52,7 +60,8 @@ class BlockStreamer:
     ``pack(block)`` moves the weights of one block, wherever they are, into page-locked
     host memory; ``start()`` then allocates the slots once every block is packed.
     Blocks may run in any order; in order, every copy overlaps the computation of the
-    block before.
+    block before. The tensors of the modules in ``skip`` are left where they are and
+    are not streamed.
     """
 
     def __init__(self, device: torch.device):
@@ -60,8 +69,8 @@ class BlockStreamer:
         self.pinned = True
         self.tensors, self.layouts, self.host, self.host_views = [], [], [], []
 
-    def pack(self, block: nn.Module, dtype: torch.dtype | None = None) -> None:
-        ts = block_tensors(block)
+    def pack(self, block: nn.Module, dtype: torch.dtype | None = None, skip=()) -> None:
+        ts = block_tensors(block, skip)
         if dtype is not None:
             for t in ts:
                 if t.is_floating_point() and t.dtype != dtype:
